@@ -1,0 +1,146 @@
+name: Build Ponpon Native (Windows)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Locate CMake project directory and version
+        id: meta
+        shell: pwsh
+        run: |
+          if (Test-Path "CMakeLists.txt") {
+            "src_dir=." | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } elseif (Test-Path "native-cpp/CMakeLists.txt") {
+            "src_dir=native-cpp" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Error "Could not find CMakeLists.txt at repo root or native-cpp/"
+            exit 1
+          }
+
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $ver = "0.1.0"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Configure (Release)
+        run: >-
+          cmake -B build-ci -S "${{ steps.meta.outputs.src_dir }}"
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build PonponNative.exe
+        run: cmake --build build-ci --config Release
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            Write-Error "ISCC.exe not found after installation."
+            exit 1
+          }
+
+      - name: Build ponpon-setup.exe
+        shell: pwsh
+        run: |
+          $srcDir = (Resolve-Path "${{ steps.meta.outputs.src_dir }}").Path
+          $buildDir = (Resolve-Path "build-ci").Path
+          $outDir = Join-Path (Get-Location).Path "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $issPath = Join-Path $srcDir "installer\ponpon.iss"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+
+          $isccArgs = @(
+            "/DAppVersion=${{ steps.meta.outputs.version }}",
+            "/DBuildDir=$buildDir",
+            "/DOutputDir=$outDir"
+          )
+
+          $iconCandidates = @(
+            (Join-Path $srcDir "resources\icon.ico"),
+            (Join-Path $srcDir "assets\icon.ico"),
+            (Join-Path (Get-Location).Path "assets\icon.ico")
+          )
+          foreach ($cand in $iconCandidates) {
+            if (Test-Path $cand) {
+              $isccArgs += "/DIconFile=$cand"
+              break
+            }
+          }
+
+          & $iscc @isccArgs $issPath
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Package ponpon-companion-extension.zip
+        shell: pwsh
+        run: |
+          $srcDir = "${{ steps.meta.outputs.src_dir }}"
+          $extDir = Join-Path $srcDir "browser-extension"
+          if (-not (Test-Path $extDir)) {
+            Write-Error "Could not find browser-extension directory at $extDir"
+            exit 1
+          }
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = Join-Path $outDir "ponpon-companion-extension.zip"
+          # Archive the folder itself (no trailing /*) so unzipping yields browser-extension/
+          Compress-Archive -Path $extDir -DestinationPath $zipPath -Force
+
+      - name: Upload ponpon-setup.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponpon-setup.exe
+          path: release-assets/ponpon-setup.exe
+          if-no-files-found: error
+
+      - name: Upload ponpon-companion-extension.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponpon-companion-extension.zip
+          path: release-assets/ponpon-companion-extension.zip
+          if-no-files-found: error
+
+      - name: Attach assets to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/ponpon-setup.exe
+            release-assets/ponpon-companion-extension.zip
+          generate_release_notes: true
