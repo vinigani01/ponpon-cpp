@@ -51,6 +51,8 @@ constexpr ArgbColor kInkPrimary = ui::asColor<ArgbColor>(ui::kInkPrimary);
 constexpr ArgbColor kInkMuted = ui::asColor<ArgbColor>(ui::kInkMuted);
 constexpr ArgbColor kInkDisabled = ui::asColor<ArgbColor>(ui::kInkDisabled);
 constexpr ArgbColor kTrackBg = ui::asColor<ArgbColor>(ui::kTrackBg);
+constexpr ArgbColor kSwitchOff = ui::asColor<ArgbColor>(ui::kSwitchOff);
+constexpr ArgbColor kSwitchOffHover = ui::asColor<ArgbColor>(ui::kSwitchOffHover);
 constexpr ArgbColor kCoralDot = ui::asColor<ArgbColor>(ui::kCoralDot);
 
 // Electron Lucide-style icon accents
@@ -698,6 +700,13 @@ struct DibCanvas {
         drawCircleFill(cx, cy + u * 0.36f, t * 0.65f, c, alphaMul);
         break;
       }
+      case UiIcon::Power: {
+        // Lucide Power icon (open top arc + vertical stem)
+        const ArgbColor c = pick(kAmberInk);
+        drawArcStroke(cx, cy + u * 0.04f, u * 0.54f, t, -1.00f, 4.14f, c, alphaMul);
+        drawLine(cx, cy - u * 0.62f, cx, cy - u * 0.04f, t, c, alphaMul);
+        break;
+      }
       case UiIcon::FileDoc:
       case UiIcon::FileImg:
       case UiIcon::FileCode:
@@ -1241,7 +1250,20 @@ void ModernMenuWindow::render() {
 
       const int tx0 = cardX_ + static_cast<int>(std::lround(padX + 38.0f * s));
       int tx1 = cardX_ + cardW_ - static_cast<int>(std::lround(padX + 10.0f * s));
-      if (it.checked) {
+      if (it.isToggle) {
+        const float sw = 34.0f * s;
+        const float sh = 18.0f * s;
+        const float sx = static_cast<float>(tx1) - sw;
+        const float sy = iconCy - sh * 0.5f;
+        const ArgbColor trackCol = it.checked
+                                       ? (hov ? ui::asColor<ArgbColor>(ui::kAmberHover) : kAmberInk)
+                                       : (hov ? kSwitchOffHover : kSwitchOff);
+        c.fillRoundedRect(sx, sy, sw, sh, sh * 0.5f, trackCol);
+        const float kr = sh * 0.36f;
+        const float kx = it.checked ? (sx + sw - sh * 0.5f) : (sx + sh * 0.5f);
+        c.drawCircleFill(kx, iconCy, kr, kAccentText, 1.0f);
+        tx1 -= static_cast<int>(std::lround(sw + 10.0f * s));
+      } else if (it.checked) {
         c.drawIcon(UiIcon::Check, static_cast<float>(tx1 - 6), iconCy, 16.5f * s, kAmberInk);
         tx1 -= static_cast<int>(std::lround(20.0f * s));
       } else if (it.showChevron) {

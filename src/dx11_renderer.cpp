@@ -367,6 +367,14 @@ bool Dx11Renderer::initialize(HWND hwnd, int width, int height) {
   currDirtyRects_.clear();
   prevDirtyRects_[0].clear();
   prevDirtyRects_[1].clear();
+  presentDirtyRects_.clear();
+  currDirtyRects_.reserve(kMaxDirtyRects);
+  prevDirtyRects_[0].reserve(kMaxDirtyRects);
+  prevDirtyRects_[1].reserve(kMaxDirtyRects);
+  presentDirtyRects_.reserve(kMaxDirtyRects);
+  retiringSwapChain_.reset();
+  retiringFrames_ = 0;
+  handoffCommitPending_ = false;
   dirtyBufferSlot_ = 0;
   fullClearFramesRemaining_ = 2;
   usePresent1_ = true;
@@ -488,7 +496,6 @@ bool Dx11Renderer::createDeviceAndSwapChain() {
     return false;
   }
 
-  ComPtr<IDXGIFactory2> dxgiFactory;
   {
     void* rawFactory = nullptr;
     hr = adapter->GetParent(kIID_IDXGIFactory2, &rawFactory);
@@ -496,28 +503,10 @@ bool Dx11Renderer::createDeviceAndSwapChain() {
       setError(formatHr(hr, L"IDXGIAdapter::GetParent(IDXGIFactory2) failed"));
       return false;
     }
-    dxgiFactory.attach(static_cast<IDXGIFactory2*>(rawFactory));
+    dxgiFactory_.attach(static_cast<IDXGIFactory2*>(rawFactory));
   }
 
-  DXGI_SWAP_CHAIN_DESC1 scDesc{};
-  scDesc.Width = static_cast<UINT>(width_);
-  scDesc.Height = static_cast<UINT>(height_);
-  scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-  scDesc.SampleDesc.Count = 1;
-  scDesc.SampleDesc.Quality = 0;
-  scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  scDesc.BufferCount = 2;
-  scDesc.Scaling = DXGI_SCALING_STRETCH;
-  scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-  scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-
-  hr = dxgiFactory->CreateSwapChainForComposition(
-      device_.get(),
-      &scDesc,
-      nullptr,
-      swapChain_.put());
-  if (FAILED(hr)) {
-    setError(formatHr(hr, L"CreateSwapChainForComposition failed"));
+  if (!createCompositionSwapChain(width_, height_, swapChain_)) {
     return false;
   }
 
@@ -1150,6 +1139,91 @@ void Dx11Renderer::updateVisualOffset() {
   }
 }
 
+bool Dx11Renderer::createCompositionSwapChain(int w, int h, ComPtr<IDXGISwapChain1>& outSc) {
+  if (!device_ || !dxgiFactory_) return false;
+  DXGI_SWAP_CHAIN_DESC1 scDesc{};
+  scDesc.Width = static_cast<UINT>(w);
+  scDesc.Height = static_cast<UINT>(h);
+  scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  scDesc.SampleDesc.Count = 1;
+  scDesc.SampleDesc.Quality = 0;
+  scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  scDesc.BufferCount = 2;
+  scDesc.Scaling = DXGI_SCALING_STRETCH;
+  scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+  scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+  HRESULT hr = dxgiFactory_->CreateSwapChainForComposition(
+      device_.get(),
+      &scDesc,
+      nullptr,
+      outSc.put());
+  if (FAILED(hr)) {
+    setError(formatHr(hr, L"CreateSwapChainForComposition failed"));
+    return false;
+  }
+  return true;
+}
+
+bool Dx11Renderer::beginSwapChainHandoff(int nextW, int nextH, int nextTopY) {
+  const int clampedW = std::clamp(nextW, 2, static_cast<int>(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+  const int clampedH = std::clamp(nextH, 2, static_cast<int>(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+  if (clampedW == width_ && clampedH == height_ && nextTopY == stripTopY_ && rtv_) {
+    return true;
+  }
+  if (!device_ || !context_ || !dxgiFactory_) {
+    return applySwapChainGeometry(clampedW, clampedH, nextTopY, true);
+  }
+
+  // Build the replacement swapchain & RTV while keeping the live visual untouched on screen.
+  // DirectComposition swaps content + Y-offset atomically after the new front buffer is presented.
+  ComPtr<IDXGISwapChain1> newSc;
+  if (!createCompositionSwapChain(clampedW, clampedH, newSc)) {
+    return applySwapChainGeometry(clampedW, clampedH, nextTopY, true);
+  }
+
+  ComPtr<ID3D11Texture2D> backBuffer;
+  void* rawBackBuffer = nullptr;
+  HRESULT hr = newSc->GetBuffer(0, kIID_ID3D11Texture2D, &rawBackBuffer);
+  if (FAILED(hr) || !rawBackBuffer) {
+    return applySwapChainGeometry(clampedW, clampedH, nextTopY, true);
+  }
+  backBuffer.attach(static_cast<ID3D11Texture2D*>(rawBackBuffer));
+
+  ComPtr<ID3D11RenderTargetView> newRtv;
+  hr = device_->CreateRenderTargetView(backBuffer.get(), nullptr, newRtv.put());
+  if (FAILED(hr) || !newRtv) {
+    return applySwapChainGeometry(clampedW, clampedH, nextTopY, true);
+  }
+
+  if (retiringSwapChain_) {
+    context_->Flush();
+    retiringSwapChain_.reset();
+    retiringFrames_ = 0;
+  }
+
+  context_->OMSetRenderTargets(0, nullptr, nullptr);
+  retiringSwapChain_ = std::move(swapChain_);
+  retiringFrames_ = 2;
+  swapChain_ = std::move(newSc);
+  rtv_ = std::move(newRtv);
+
+  width_ = clampedW;
+  height_ = clampedH;
+  stripTopY_ = nextTopY;
+  diag_.width = width_;
+  diag_.height = height_;
+  gpuFencePending_ = false;
+  gpuTimestampsPending_ = false;
+  currDirtyRects_.clear();
+  prevDirtyRects_[0].clear();
+  prevDirtyRects_[1].clear();
+  dirtyBufferSlot_ = 0;
+  fullClearFramesRemaining_ = 2;
+  handoffCommitPending_ = true;
+  return true;
+}
+
 bool Dx11Renderer::applySwapChainGeometry(int nextW, int nextH, int nextTopY, bool commitNow) {
   const int clampedW = std::clamp(nextW, 2, static_cast<int>(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
   const int clampedH = std::clamp(nextH, 2, static_cast<int>(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
@@ -1519,23 +1593,21 @@ bool Dx11Renderer::renderFrame(const SceneSnapshot& rawSnap, float timeSec, bool
 
   // Auto-expand from bottom strip to full work-area height if any rendered item rises above stripTopY_,
   // and shrink back down only after content stays comfortably inside the strip past the cooldown window.
-  bool pendingVisualCommit = false;
+  // Uses atomic swapchain handoff so DirectComposition never displays a resized/empty/offset frame.
   const int defaultStripH = computeDefaultStripHeight(workHeight_);
   const int defaultStripTopY = workHeight_ - defaultStripH;
   if (defaultStripH >= workHeight_) {
     if (!stripExpanded_ || stripTopY_ != 0) {
-      if (!applySwapChainGeometry(workWidth_, workHeight_, 0, false)) return false;
+      if (!beginSwapChainHandoff(workWidth_, workHeight_, 0)) return false;
       stripExpanded_ = true;
-      pendingVisualCommit = true;
     }
   } else {
     const float requiredTopY = computeRequiredTopY(rawSnap);
     if (requiredTopY < static_cast<float>(defaultStripTopY)) {
       lastHighContentTime_ = frameStart;
       if (!stripExpanded_) {
-        if (!applySwapChainGeometry(workWidth_, workHeight_, 0, false)) return false;
+        if (!beginSwapChainHandoff(workWidth_, workHeight_, 0)) return false;
         stripExpanded_ = true;
-        pendingVisualCommit = true;
       }
     } else if (stripExpanded_) {
       if (requiredTopY < static_cast<float>(defaultStripTopY + kStripShrinkMarginPx)) {
@@ -1544,9 +1616,8 @@ bool Dx11Renderer::renderFrame(const SceneSnapshot& rawSnap, float timeSec, bool
         const float quietSec =
             std::chrono::duration<float>(frameStart - lastHighContentTime_).count();
         if (quietSec >= kStripShrinkCooldownSec) {
-          if (!applySwapChainGeometry(workWidth_, defaultStripH, defaultStripTopY, false)) return false;
+          if (!beginSwapChainHandoff(workWidth_, defaultStripH, defaultStripTopY)) return false;
           stripExpanded_ = false;
-          pendingVisualCommit = true;
         }
       }
     }
@@ -2138,12 +2209,11 @@ bool Dx11Renderer::renderFrame(const SceneSnapshot& rawSnap, float timeSec, bool
     return true;
   }
 
-  if (!didFullClear && usePresent1_) {
-    std::vector<RECT> presentDirty;
-    presentDirty.reserve(currDirtyRects_.size() + prevPresented.size());
+  if (!didFullClear && usePresent1_ && !handoffCommitPending_) {
+    presentDirtyRects_.clear();
     auto pushMerged = [&](const RECT& r) {
       if (r.right <= r.left || r.bottom <= r.top) return;
-      for (RECT& ex : presentDirty) {
+      for (RECT& ex : presentDirtyRects_) {
         if (r.left <= ex.right && r.right >= ex.left && r.top <= ex.bottom && r.bottom >= ex.top) {
           ex.left = std::min(ex.left, r.left);
           ex.top = std::min(ex.top, r.top);
@@ -2152,29 +2222,32 @@ bool Dx11Renderer::renderFrame(const SceneSnapshot& rawSnap, float timeSec, bool
           return;
         }
       }
-      if (presentDirty.size() >= kMaxDirtyRects) {
-        RECT& ex = presentDirty.back();
+      if (presentDirtyRects_.size() >= kMaxDirtyRects) {
+        RECT& ex = presentDirtyRects_.back();
         ex.left = std::min(ex.left, r.left);
         ex.top = std::min(ex.top, r.top);
         ex.right = std::max(ex.right, r.right);
         ex.bottom = std::max(ex.bottom, r.bottom);
       } else {
-        presentDirty.push_back(r);
+        presentDirtyRects_.push_back(r);
       }
     };
     for (const RECT& r : currDirtyRects_) pushMerged(r);
     for (const RECT& r : prevPresented) pushMerged(r);
 
     DXGI_PRESENT_PARAMETERS params{};
-    params.DirtyRectsCount = static_cast<UINT>(presentDirty.size());
-    params.pDirtyRects = presentDirty.empty() ? nullptr : presentDirty.data();
+    params.DirtyRectsCount = static_cast<UINT>(presentDirtyRects_.size());
+    params.pDirtyRects = presentDirtyRects_.empty() ? nullptr : presentDirtyRects_.data();
     hr = swapChain_->Present1(vsync ? 1u : 0u, 0, &params);
     if (hr == DXGI_ERROR_INVALID_CALL) {
       usePresent1_ = false;
       hr = swapChain_->Present(vsync ? 1u : 0u, 0);
     }
   } else {
-    hr = swapChain_->Present(vsync ? 1u : 0u, 0);
+    // On handoff frame, present with syncInterval=0 so the fresh front buffer is ready immediately
+    // before DirectComposition atomically flips SetContent + SetOffsetY in a single DWM frame.
+    const UINT syncInterval = (handoffCommitPending_ || !vsync) ? 0u : 1u;
+    hr = swapChain_->Present(syncInterval, 0);
   }
 
   if (hr == DXGI_STATUS_OCCLUDED) {
@@ -2195,8 +2268,15 @@ bool Dx11Renderer::renderFrame(const SceneSnapshot& rawSnap, float timeSec, bool
     if (fullClearFramesRemaining_ > 0) {
       --fullClearFramesRemaining_;
     }
-    if (pendingVisualCommit) {
+    if (handoffCommitPending_) {
+      handoffCommitPending_ = false;
+      if (dcompVisual_) {
+        dcompVisual_->SetContent(swapChain_.get());
+        updateVisualOffset();
+      }
       commitComposition();
+    } else if (retiringSwapChain_ && --retiringFrames_ <= 0) {
+      retiringSwapChain_.reset();
     }
   }
 
@@ -2503,6 +2583,7 @@ void Dx11Renderer::shutdown() {
   currDirtyRects_.clear();
   prevDirtyRects_[0].clear();
   prevDirtyRects_[1].clear();
+  presentDirtyRects_.clear();
   dirtyBufferSlot_ = 0;
   fullClearFramesRemaining_ = 2;
   tsEndQuery_.reset();
@@ -2537,7 +2618,11 @@ void Dx11Renderer::shutdown() {
   dcompVisual_.reset();
   dcompTarget_.reset();
   dcompDevice_.reset();
+  retiringSwapChain_.reset();
+  retiringFrames_ = 0;
+  handoffCommitPending_ = false;
   swapChain_.reset();
+  dxgiFactory_.reset();
   context_.reset();
   device_.reset();
   hwnd_ = nullptr;

@@ -69,6 +69,7 @@ target_link_libraries(PonponNative PRIVATE
   bcrypt
   uuid
   shell32
+  advapi32
 )
 
 # Copy HLSL next to the executable for live shader iteration (also embedded in RCDATA 101)

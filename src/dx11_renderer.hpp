@@ -110,6 +110,7 @@ class Dx11Renderer {
 
  private:
   bool createDeviceAndSwapChain();
+  bool createCompositionSwapChain(int w, int h, ComPtr<IDXGISwapChain1>& outSc);
   bool createRenderTarget();
   bool compileShaders();
   bool createPipelineStates();
@@ -120,6 +121,7 @@ class Dx11Renderer {
   float computeRequiredTopY(const SceneSnapshot& snap) const;
   void updateVisualOffset();
   bool applySwapChainGeometry(int nextW, int nextH, int nextTopY, bool commitNow = true);
+  bool beginSwapChainHandoff(int nextW, int nextH, int nextTopY);
   void recordDirtyRect(const RECT& r);
   bool computeEntityRect(float anchorX, float anchorY, float scalePx, float boundRadius, RECT& outRect) const;
   void fillShaderConstants(const SceneSnapshot& snap, float timeSec, PonponShaderConstants& out) const;
@@ -137,11 +139,15 @@ class Dx11Renderer {
   static constexpr int kMinStripHeightPx = 360;
   static constexpr float kStripHeightRatio = 0.35f;
   static constexpr int kStripShrinkMarginPx = 48;
-  static constexpr float kStripShrinkCooldownSec = 2.0f;
+  static constexpr float kStripShrinkCooldownSec = 2.5f;
 
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
+  ComPtr<IDXGIFactory2> dxgiFactory_;
   ComPtr<IDXGISwapChain1> swapChain_;
+  ComPtr<IDXGISwapChain1> retiringSwapChain_;
+  int retiringFrames_ = 0;
+  bool handoffCommitPending_ = false;
   ComPtr<ID3D11RenderTargetView> rtv_;
   ComPtr<ID3D11Query> gpuFenceQuery_;
   ComPtr<ID3D11Query> tsDisjointQuery_;
@@ -202,6 +208,7 @@ class Dx11Renderer {
   static constexpr size_t kMaxDirtyRects = 16;
   std::vector<RECT> currDirtyRects_;
   std::vector<RECT> prevDirtyRects_[2];
+  std::vector<RECT> presentDirtyRects_;
   int dirtyBufferSlot_ = 0;
   int fullClearFramesRemaining_ = 2;
   bool usePresent1_ = true;

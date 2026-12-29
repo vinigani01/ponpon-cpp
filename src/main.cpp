@@ -9,6 +9,7 @@
 #include <windowsx.h>
 #include <ole2.h>
 #include <shellapi.h>
+#include <winreg.h>
 
 #include <algorithm>
 #include <chrono>
@@ -69,6 +70,7 @@ enum MenuCommandId : UINT {
   kCmdFactoryReset = 1019,
   kCmdMoreOptions = 1020,
   kCmdMenuBack = 1021,
+  kCmdStartWithWindows = 1022,
   kCmdQuit = 1099,
 };
 
@@ -141,6 +143,7 @@ struct AppState {
   float lastPanelDrawerX = -9999.0f;
   float lastPanelDrawerY = -9999.0f;
   bool petInitialized = false;
+  bool startWithWindows = true;
 
   int workLeft = 0;
   int workTop = 0;
@@ -329,6 +332,7 @@ struct PersistedSettings {
   float drawerNormX = 0.35f;
   float drawerNormY = 0.96f;
   bool hasDrawerPos = false;
+  bool startWithWindows = true;
 };
 
 PersistedSettings loadAppSettings() {
@@ -384,10 +388,70 @@ PersistedSettings loadAppSettings() {
       if (endPtr != val.c_str() && std::isfinite(parsed)) {
         s.drawerNormY = ponpon::clampf(parsed, 0.10f, 1.0f);
       }
+    } else if (key == "startWithWindows") {
+      s.startWithWindows = !(val == "0" || val == "false");
     }
   }
   s.hasDrawerPos = s.drawerManual && s.hasDrawerNormX;
   return s;
+}
+
+bool syncWindowsStartupSetting(bool enabled) {
+  static constexpr const wchar_t* kRunSubkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+  static constexpr const wchar_t* kRunValueName = L"PonponNative";
+
+  HKEY hKey = nullptr;
+  const LONG openRes = RegCreateKeyExW(
+      HKEY_CURRENT_USER,
+      kRunSubkey,
+      0,
+      nullptr,
+      REG_OPTION_NON_VOLATILE,
+      KEY_SET_VALUE,
+      nullptr,
+      &hKey,
+      nullptr);
+  if (openRes != ERROR_SUCCESS || !hKey) {
+    return false;
+  }
+
+  bool ok = false;
+  if (enabled) {
+    std::wstring exePath(MAX_PATH, L'\0');
+    while (true) {
+      const DWORD len = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
+      if (len == 0) {
+        exePath.clear();
+        break;
+      }
+      if (len < exePath.size() - 1) {
+        exePath.resize(len);
+        break;
+      }
+      if (exePath.size() >= 32768) {
+        exePath.clear();
+        break;
+      }
+      exePath.resize(exePath.size() * 2);
+    }
+    if (!exePath.empty()) {
+      const std::wstring cmd = L"\"" + exePath + L"\"";
+      const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+      ok = (RegSetValueExW(
+                hKey,
+                kRunValueName,
+                0,
+                REG_SZ,
+                reinterpret_cast<const BYTE*>(cmd.c_str()),
+                bytes) == ERROR_SUCCESS);
+    }
+  } else {
+    const LONG delRes = RegDeleteValueW(hKey, kRunValueName);
+    ok = (delRes == ERROR_SUCCESS || delRes == ERROR_FILE_NOT_FOUND);
+  }
+
+  RegCloseKey(hKey);
+  return ok;
 }
 
 void saveAppSettings(const AppState& app) {
@@ -403,12 +467,13 @@ void saveAppSettings(const AppState& app) {
       ? app.customHouseNormX
       : ponpon::clampf(app.pet.houseX() / static_cast<float>(app.workWidth), 0.04f, 0.96f);
 
-  char buf[384] = {};
+  char buf[448] = {};
   std::snprintf(
       buf,
       sizeof(buf),
       "[Settings]\r\nscale=%.2f\r\nalwaysUpright=%d\r\nhouseNormX=%.5f\r\nhouseVisible=%d\r\n"
-      "drawerVisible=%d\r\ndrawerManual=%d\r\ndrawerNormX=%.5f\r\ndrawerNormY=%.5f\r\n",
+      "drawerVisible=%d\r\ndrawerManual=%d\r\ndrawerNormX=%.5f\r\ndrawerNormY=%.5f\r\n"
+      "startWithWindows=%d\r\n",
       static_cast<double>(ponpon::clampf(app.pet.scale(), 0.75f, 1.50f)),
       (app.pet.posePreference() == ponpon::PosePreference::AlwaysUpright) ? 1 : 0,
       static_cast<double>(houseNormX),
@@ -420,7 +485,8 @@ void saveAppSettings(const AppState& app) {
                               : ponpon::clampf(app.drawer.x() / static_cast<float>(app.workWidth), 0.03f, 0.97f)),
       static_cast<double>(app.hasCustomDrawerPos
                               ? app.customDrawerNormY
-                              : ponpon::clampf(app.drawer.y() / static_cast<float>(app.workHeight), 0.10f, 1.0f)));
+                              : ponpon::clampf(app.drawer.y() / static_cast<float>(app.workHeight), 0.10f, 1.0f)),
+      app.startWithWindows ? 1 : 0);
   ofs << buf;
   ofs.flush();
   const bool ok = ofs.good();
@@ -1443,6 +1509,11 @@ void executeContextCommand(
       app.pet.setScale(1.50f);
       saveAppSettings(app);
       break;
+    case kCmdStartWithWindows:
+      app.startWithWindows = !app.startWithWindows;
+      syncWindowsStartupSetting(app.startWithWindows);
+      saveAppSettings(app);
+      break;
     case kCmdFactoryReset: {
       const RECT wa{app.workLeft, app.workTop, app.workLeft + app.workWidth, app.workTop + app.workHeight};
       ensureFactoryResetDialogWindow(app);
@@ -1537,6 +1608,8 @@ void performFactoryReset(AppState& app) {
   app.draggingSignpost = false;
   app.signpostDragMoved = false;
   app.arrivalBubbleHovered = false;
+  app.startWithWindows = true;
+  syncWindowsStartupSetting(true);
 
   app.pet.resetForFactoryReset();
   {
@@ -1669,6 +1742,18 @@ ponpon::ModernMenuSpec buildMoreOptionsMenuSpec(const AppState& app) {
   };
   spec.items.push_back(std::move(scaleItem));
   spec.items.push_back({ponpon::ModernMenuItemKind::Separator, 0, ponpon::UiIcon::None, L"", L"", false, false, false, false, false, {}});
+
+  ponpon::ModernMenuItem startupItem{};
+  startupItem.kind = ponpon::ModernMenuItemKind::Action;
+  startupItem.cmdId = kCmdStartWithWindows;
+  startupItem.icon = ponpon::UiIcon::Power;
+  startupItem.label = L"Start With Windows";
+  startupItem.checked = app.startWithWindows;
+  startupItem.keepOpen = true;
+  startupItem.isToggle = true;
+  spec.items.push_back(std::move(startupItem));
+
+  spec.items.push_back({ponpon::ModernMenuItemKind::Separator, 0, ponpon::UiIcon::None, L"", L"", false, false, false, false, false, {}});
   spec.items.push_back({ponpon::ModernMenuItemKind::Action, kCmdFactoryReset, ponpon::UiIcon::Reset, L"Factory Reset", L"", false, false, false, false, false, {}});
   spec.items.push_back({ponpon::ModernMenuItemKind::Action, kCmdQuit, ponpon::UiIcon::Quit, L"Quit Ponpon", L"", false, false, true, false, false, {}});
   return spec;
@@ -1687,6 +1772,13 @@ void showContextMenu(AppState& app, int /*screenX*/, int /*screenY*/) {
         }
         if (cmd == kCmdMenuBack) {
           app.contextMenu.replaceSpec(buildMainContextMenuSpec(app));
+          return;
+        }
+        if (cmd == kCmdStartWithWindows) {
+          app.startWithWindows = !app.startWithWindows;
+          syncWindowsStartupSetting(app.startWithWindows);
+          saveAppSettings(app);
+          app.contextMenu.replaceSpec(buildMoreOptionsMenuSpec(app));
           return;
         }
         executeContextCommand(app, cmd, &anchor);
@@ -2974,6 +3066,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
   loadFileDrawer(app);
   {
     const PersistedSettings saved = loadAppSettings();
+    app.startWithWindows = saved.startWithWindows;
+    syncWindowsStartupSetting(app.startWithWindows);
     app.pet.setScale(saved.scale);
     app.pet.setPosePreference(saved.posePref);
     app.pet.setHouseVisible(saved.houseVisible);

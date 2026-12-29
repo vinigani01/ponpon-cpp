@@ -45,6 +45,7 @@ enum class UiIcon : uint8_t {
   More,
   Back,
   Warning,
+  Power,
   FileDoc,
   FileImg,
   FileCode,
@@ -89,6 +90,7 @@ struct ModernMenuItem {
   bool keepOpen = false;
   bool showChevron = false;
   std::vector<ModernMenuScaleOption> scaleOptions;
+  bool isToggle = false;
 };
 
 struct ModernMenuSpec {
