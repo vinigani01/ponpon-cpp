@@ -206,7 +206,16 @@ void ensureDrawerPanelWindow(AppState& app);
 std::wstring getDataDirectory() {
   wchar_t buf[MAX_PATH] = {};
   DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-  std::wstring base = (len > 0 && len < MAX_PATH) ? std::wstring(buf, len) : L".";
+  std::wstring base;
+  if (len > 0 && len < MAX_PATH) {
+    base.assign(buf, len);
+  } else {
+    DWORD tempLen = GetTempPathW(MAX_PATH, buf);
+    base = (tempLen > 0 && tempLen < MAX_PATH) ? std::wstring(buf, tempLen) : L".";
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+      base.pop_back();
+    }
+  }
   std::wstring dir = base + L"\\PonponNative";
   CreateDirectoryW(dir.c_str(), nullptr);
   return dir;
@@ -2984,6 +2993,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
   HANDLE instanceMutex = CreateMutexW(nullptr, TRUE, kMutexName);
   if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    writeLogLine(L"[Startup] Existing instance detected; exiting.");
     CloseHandle(instanceMutex);
     return 0;
   }

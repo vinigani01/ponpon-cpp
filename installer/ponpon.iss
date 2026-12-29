@@ -15,11 +15,11 @@ AppId={{7A6D4E52-3F8B-4B9E-A82C-9E5C1D2B4F01}
 AppName=Ponpon
 AppVersion={#AppVersion}
 AppPublisher=Ponpon
-DefaultDirName={autopf}\Ponpon
+DefaultDirName={localappdata}\Programs\Ponpon
+UsePreviousAppDir=no
 DefaultGroupName=Ponpon
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
@@ -28,6 +28,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+CloseApplicationsFilter=PonponNative.exe
 RestartApplications=no
 UninstallDisplayIcon={app}\PonponNative.exe
 #ifdef IconFile
@@ -46,11 +47,20 @@ Source: "{#BuildDir}\PonponNative.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\shaders\ponpon.hlsl"; DestDir: "{app}\shaders"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Ponpon"; Filename: "{app}\PonponNative.exe"
-Name: "{autodesktop}\Ponpon"; Filename: "{app}\PonponNative.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Ponpon"; Filename: "{app}\PonponNative.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\Ponpon"; Filename: "{app}\PonponNative.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PonponNative"; ValueData: """{app}\PonponNative.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\PonponNative.exe"; Description: "Launch Ponpon"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\PonponNative.exe"; WorkingDir: "{app}"; Description: "Launch Ponpon"; Flags: nowait postinstall runasoriginaluser skipifsilent
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM PonponNative.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;
