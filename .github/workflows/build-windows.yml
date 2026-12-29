@@ -107,7 +107,7 @@ jobs:
             exit $LASTEXITCODE
           }
 
-      - name: Package ponpon-companion-extension.zip
+      - name: Stage and package ponpon.zip
         shell: pwsh
         run: |
           $srcDir = "${{ steps.meta.outputs.src_dir }}"
@@ -116,31 +116,39 @@ jobs:
             Write-Error "Could not find browser-extension directory at $extDir"
             exit 1
           }
-          $outDir = "release-assets"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $zipPath = Join-Path $outDir "ponpon-companion-extension.zip"
-          # Archive the folder itself (no trailing /*) so unzipping yields browser-extension/
-          Compress-Archive -Path $extDir -DestinationPath $zipPath -Force
+          if (-not (Test-Path (Join-Path $extDir "manifest.json"))) {
+            Write-Error "Could not find manifest.json inside $extDir"
+            exit 1
+          }
 
-      - name: Upload ponpon-setup.exe artifact
+          $setupPath = "release-assets/ponpon-setup.exe"
+          if (-not (Test-Path $setupPath)) {
+            Write-Error "Could not find installer at $setupPath"
+            exit 1
+          }
+
+          $stageDir = "release-stage"
+          if (Test-Path $stageDir) {
+            Remove-Item -Path $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item -Path $setupPath -Destination (Join-Path $stageDir "ponpon-setup.exe") -Force
+          Copy-Item -Path $extDir -Destination (Join-Path $stageDir "ponpon-extension") -Recurse -Force
+
+          $zipPath = "release-assets/ponpon.zip"
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+
+      - name: Upload ponpon artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ponpon-setup.exe
-          path: release-assets/ponpon-setup.exe
+          name: ponpon
+          path: release-stage/*
           if-no-files-found: error
 
-      - name: Upload ponpon-companion-extension.zip artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ponpon-companion-extension.zip
-          path: release-assets/ponpon-companion-extension.zip
-          if-no-files-found: error
-
-      - name: Attach assets to GitHub Release (on v* tag)
+      - name: Attach ponpon.zip to GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            release-assets/ponpon-setup.exe
-            release-assets/ponpon-companion-extension.zip
+          files: release-assets/ponpon.zip
           generate_release_notes: true
